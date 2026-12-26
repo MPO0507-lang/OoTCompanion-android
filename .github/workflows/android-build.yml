@@ -1,0 +1,1692 @@
+name: Android build
+
+# Workflow AUTOSSUFICIENTE: este arquivo cria o projeto Android inteiro, roda os testes do nucleo e gera o APK.
+# Cole em .github/workflows/android-build.yml e rode em Actions > Android build > Run workflow.
+#
+# Assinatura estavel (para atualizar o app sem desinstalar): crie os segredos ANDROID_KEYSTORE_BASE64 e
+# ANDROID_KEYSTORE_PASSWORD. Sem eles, o APK sai com a chave de depuracao.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Escrever o projeto (configuracao e nucleo)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force (Split-Path -Parent 'project/settings.gradle') | Out-Null
+          @'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = 'OoTCompanion'
+          include ':app'
+          '@ | Set-Content -Path 'project/settings.gradle' -Encoding utf8NoBOM
+
+          New-Item -ItemType Directory -Force (Split-Path -Parent 'project/build.gradle') | Out-Null
+          @'
+          plugins {
+              id 'com.android.application' version '8.7.3' apply false
+          }
+          '@ | Set-Content -Path 'project/build.gradle' -Encoding utf8NoBOM
+
+          New-Item -ItemType Directory -Force (Split-Path -Parent 'project/gradle.properties') | Out-Null
+          @'
+          org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8
+          android.useAndroidX=false
+          android.nonTransitiveRClass=true
+          '@ | Set-Content -Path 'project/gradle.properties' -Encoding utf8NoBOM
+
+          New-Item -ItemType Directory -Force (Split-Path -Parent 'project/README.md') | Out-Null
+          @'
+          # OoT Companion (S24 FE)
+
+          Companheiro do **Banana Native** para o Ocarina of Time remake no Galaxy S24 FE (8 GB) e celulares parecidos.
+          Ele **nao roda o jogo**: o jogo roda no Banana Native. Este app:
+
+          - mede o aparelho (RAM total e livre, Android, Vulkan, armazenamento) e da um veredito e um perfil recomendado;
+          - tem perfis de opcoes (Performance, Economia extrema de RAM, Equilibrado, Qualidade) com as chaves reais do host (DM_*),
+            gera o `env.txt` e mostra os valores para aplicar no Banana Native;
+          - confere pacotes de driver de GPU (.zip) antes de voce importa-los (meta.json, biblioteca ARM64, API minima, limites, SHA-256).
+
+          Os perfis sao um ponto de partida: nenhum valor foi medido no S24 FE ainda.
+
+          ## Testes
+          `bash tests/run.sh [iteracoes]` roda os testes do nucleo (sem Android).
+          '@ | Set-Content -Path 'project/README.md' -Encoding utf8NoBOM
+
+          New-Item -ItemType Directory -Force (Split-Path -Parent 'project/app/build.gradle') | Out-Null
+          @'
+          plugins {
+              id 'com.android.application'
+          }
+
+          def keystoreFile = System.getenv('KEYSTORE_FILE')
+
+          android {
+              namespace 'app.ootcompanion'
+              compileSdk 34
+
+              defaultConfig {
+                  applicationId 'app.ootcompanion'
+                  minSdk 29
+                  targetSdk 34
+                  versionCode((System.getenv('VERSION_CODE') ?: '1').toInteger())
+                  versionName(System.getenv('VERSION_NAME') ?: '1.0')
+              }
+
+              signingConfigs {
+                  release {
+                      if (keystoreFile) {
+                          storeFile file(keystoreFile)
+                          storePassword System.getenv('KEYSTORE_PASSWORD')
+                          keyAlias System.getenv('KEY_ALIAS') ?: 'oot'
+                          keyPassword System.getenv('KEYSTORE_PASSWORD')
+                      }
+                  }
+              }
+
+              buildTypes {
+                  release {
+                      minifyEnabled false
+                      // Sem keystore estavel o APK sai assinado com a chave de depuracao (atualizar por cima pode exigir desinstalar).
+                      signingConfig keystoreFile ? signingConfigs.release : signingConfigs.debug
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+
+              lint {
+                  abortOnError false
+                  checkReleaseBuilds false
+              }
+          }
+          '@ | Set-Content -Path 'project/app/build.gradle' -Encoding utf8NoBOM
+
+          New-Item -ItemType Directory -Force (Split-Path -Parent 'project/app/src/main/AndroidManifest.xml') | Out-Null
+          @'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <!-- Para saber se o Banana Native esta instalado e abri-lo. Nenhuma permissao e necessaria. -->
+              <queries>
+                  <package android:name="dev.bananative.app" />
+              </queries>
+
+              <application
+                  android:allowBackup="false"
+                  android:label="OoT Companion"
+                  android:theme="@android:style/Theme.DeviceDefault">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:configChanges="orientation|screenSize|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          '@ | Set-Content -Path 'project/app/src/main/AndroidManifest.xml' -Encoding utf8NoBOM
+
+          New-Item -ItemType Directory -Force (Split-Path -Parent 'project/app/src/main/java/app/ootcompanion/core/Catalog.java') | Out-Null
+          @'
+          package app.ootcompanion.core;
+
+          import java.util.ArrayList;
+          import java.util.Collections;
+          import java.util.LinkedHashMap;
+          import java.util.List;
+          import java.util.Map;
+
+          /**
+           * Catalogo de opcoes e perfis. As chaves (DM_*) sao as do host nxnative/Banana Native para o
+           * Ocarina of Time (v131072); o significado de cada uma vem das tabelas internas do proprio Banana Native.
+           * Valor vazio ("") = nao gravar a chave (vale o padrao do host).
+           */
+          public final class Catalog {
+              private Catalog() {}
+
+              public enum Type { CHOICE, TOGGLE }
+
+              public enum Area {
+                  GRAPHICS("Gráficos"), PERFORMANCE("Desempenho"), MEMORY("Memória"), GAME("Jogo");
+                  public final String title;
+                  Area(String t) { title = t; }
+              }
+
+              public static final class Option {
+                  public final String key, label, help, warn;
+                  public final Area area;
+                  public final Type type;
+                  public final String[] values, labels;
+                  public final boolean restart;
+                  /** true quando o nome da chave foi deduzido e nao confirmado. */
+                  public final boolean inferred;
+
+                  Option(String key, Area area, Type type, String label, String help, String warn, boolean restart,
+                         boolean inferred, String[] values, String[] labels) {
+                      this.key = key; this.area = area; this.type = type; this.label = label; this.help = help;
+                      this.warn = warn; this.restart = restart; this.inferred = inferred; this.values = values; this.labels = labels;
+                  }
+
+                  public boolean accepts(String v) {
+                      if (v == null) return false;
+                      for (String x : values) if (x.equals(v)) return true;
+                      return false;
+                  }
+
+                  public int indexOf(String v) {
+                      for (int i = 0; i < values.length; i++) if (values[i].equals(v == null ? "" : v)) return i;
+                      return 0;
+                  }
+              }
+
+              public static final class Profile {
+                  public final String id, name, summary;
+                  public final Map<String, String> values;
+                  Profile(String id, String name, String summary, Map<String, String> values) {
+                      this.id = id; this.name = name; this.summary = summary;
+                      this.values = Collections.unmodifiableMap(values);
+                  }
+              }
+
+              private static final List<Option> OPTIONS = new ArrayList<>();
+              private static final Map<String, Option> BY_KEY = new LinkedHashMap<>();
+              private static final List<Profile> PROFILES = new ArrayList<>();
+
+              private static void add(Option o) { OPTIONS.add(o); BY_KEY.put(o.key, o); }
+
+              private static Option build(String key, Area area, Type type, String label, String help, String warn,
+                                          boolean restart, boolean inferred, String... pairs) {
+                  int n = pairs.length / 2 + 1;
+                  String[] v = new String[n], l = new String[n];
+                  v[0] = ""; l[0] = "Padrão do jogo";
+                  for (int i = 0; i < pairs.length; i += 2) { v[i / 2 + 1] = pairs[i]; l[i / 2 + 1] = pairs[i + 1]; }
+                  return new Option(key, area, type, label, help, warn, restart, inferred, v, l);
+              }
+
+              private static void choice(String key, Area a, String label, String help, String warn, boolean restart, String... pairs) {
+                  add(build(key, a, Type.CHOICE, label, help, warn, restart, false, pairs));
+              }
+
+              private static void toggle(String key, Area a, String label, String help, String warn, boolean restart) {
+                  add(build(key, a, Type.TOGGLE, label, help, warn, restart, false, "1", "Ligado", "0", "Desligado"));
+              }
+
+              static {
+                  // ---------------- Gráficos
+                  choice("DM_WINDOW_SIZE", Area.GRAPHICS, "Resolução do jogo",
+                         "Tamanho da janela do jogo; os alvos 3D escalam com ele.", "", true,
+                         "2560x1440", "1440p", "1920x1080", "1080p", "1280x720", "720p");
+                  add(build("DM_RENDER_SCALE", Area.GRAPHICS, Type.CHOICE, "Escala de render 3D (experimental)",
+                         "Fixa as vistas 3D numa fração do tamanho e desliga a resolução dinâmica.",
+                         "O nome desta chave foi deduzido; se o host não a reconhecer, ela não faz efeito.", false, true,
+                         "0.6133", "≈720p fixa", "0.46875", "≈540p fixa", "0.4167", "≈480p fixa", "0.3125", "≈360p fixa"));
+                  choice("DM_VK_NDSR", Area.GRAPHICS, "Upscaler",
+                         "O que roda no lugar da rede neural de upscale do jogo. A rede do jogo é a mais pesada.", "", false,
+                         "4", "SGSR 1 (nítido, leve)", "1", "Estiramento suave (mais barato)", "2", "FSR 1", "3", "Vizinho mais próximo",
+                         "0", "Rede do próprio jogo (pesada)");
+                  choice("DM_OOT_DRAW_DISTANCE", Area.GRAPHICS, "Distância de desenho",
+                         "Limita até onde a câmera enxerga, em unidades do jogo. O jogo deixa de desenhar o que passa disso.",
+                         "O cenário distante some e aparece conforme você anda.", false,
+                         "300", "Longa (300)", "150", "Média (150)", "80", "Curta (80)", "40", "Muito curta (40)");
+                  choice("DM_OOT_FOG_AT_CUT", Area.GRAPHICS, "Neblina no corte",
+                         "Esconde o corte da distância de desenho com neblina. Só vale com a distância de desenho definida.", "", false,
+                         "1", "Leve", "2", "Média", "3", "Forte");
+                  choice("DM_OOT_FOLIAGE_DISTANCE", Area.GRAPHICS, "Distância da folhagem",
+                         "Porcentagem da distância em que árvores baixas, folhas e vegetação rasteira são desenhadas.", "", false,
+                         "75", "Longa (75%)", "50", "Média (50%)", "35", "Curta (35%)", "25", "Mínima (25%)");
+                  choice("DM_OOT_LOD_SCALE", Area.GRAPHICS, "Distância dos níveis de detalhe",
+                         "Os modelos trocam para versões mais simples mais perto da câmera.", "", false,
+                         "0.75", "Um pouco mais perto", "0.5", "Mais perto", "0.3", "Muito mais perto");
+                  choice("DM_OOT_SHADOW_RANGE", Area.GRAPHICS, "Alcance das sombras",
+                         "Limita a última faixa da sombra dinâmica: o último dos três mapas de sombra cobre e desenha menos.", "", false,
+                         "500", "Longo (500)", "200", "Médio (200)", "100", "Curto (100)", "50", "Muito curto (50)");
+                  toggle("DM_VK_VEGETATION", Area.GRAPHICS, "Vegetação completa",
+                         "Desligado omite os desenhos de vegetação revisados pelo perfil do jogo: ganha desempenho, a vegetação some.",
+                         "Visual bem mais vazio.", false);
+                  toggle("DM_VK_STRETCH", Area.GRAPHICS, "Esticar para a tela",
+                         "Estica a imagem por toda a janela em vez de manter a proporção.", "", false);
+                  choice("DM_VK_PICTURE_ASPECT", Area.GRAPHICS, "Formato da imagem",
+                         "Ajusta a imagem e as câmeras 3D a esta proporção (largura:altura).", "", false,
+                         "13:6", "Tela cheia do S24 FE (13:6)", "20:9", "20:9", "21:9", "21:9", "4:3", "4:3");
+
+                  // ---------------- Desempenho
+                  choice("DM_FPS_TARGET", Area.PERFORMANCE, "Limite de quadros",
+                         "Fixa o alvo em 30 ou 60 quadros por segundo.", "Num celular de 8 GB, 30 costuma ser mais estável.", false,
+                         "30", "30 fps", "60", "60 fps");
+                  toggle("DM_OOT_FPS_UNLOCK", Area.PERFORMANCE, "Quadros liberados (lógica em tempo real)",
+                         "A lógica do jogo segue o tempo real: a velocidade se mantém quando os fps mudam. Não aumenta os fps.", "", true);
+                  choice("DM_VK_PSO_ASYNC", Area.PERFORMANCE, "Pipelines em segundo plano (threads)",
+                         "Threads que montam os pipelines gráficos que faltam (no máximo 4). O launcher usa 2 por padrão.", "", true,
+                         "0", "Nenhuma", "1", "1", "2", "2", "3", "3", "4", "4");
+                  choice("DM_VK_PSO_SLOTS", Area.PERFORMANCE, "Compilações simultâneas",
+                         "Quantas compilações de pipeline rodam ao mesmo tempo. Menos economiza memória e CPU.", "", false,
+                         "1", "1", "2", "2", "4", "4");
+                  toggle("DM_VK_INSTANCE", Area.PERFORMANCE, "Desenhos instanciados",
+                         "Junta repetições do mesmo modelo num só desenho. Menos CPU; pode causar falhas visuais.", "Experimental.", false);
+                  toggle("DM_VK_MESH", Area.PERFORMANCE, "Mesh shaders do driver",
+                         "Desligado emula os estágios de task e mesh por compute. Ligado usa a extensão do driver, se houver.", "", true);
+
+                  // ---------------- Memória
+                  toggle("DM_MEM_FILEBACK", Area.MEMORY, "Memória apoiada em arquivo",
+                         "Base do RAM saver: páginas limpas vão para um arquivo temporário em vez de ficarem na RAM.", "Grava no armazenamento.", false);
+                  choice("DM_MEM_FILEBACK_KINDS", Area.MEMORY, "O que vai para o armazenamento",
+                         "Quais pools de memória viram arquivo. Com texturas, cada área carregada grava no armazenamento.",
+                         "Texturas: mais gravações no armazenamento (desgaste).", false,
+                         "shader", "Só shaders", "shader,texture", "Shaders e texturas");
+                  choice("DM_VK_RAM_SAVER", Area.MEMORY, "RAM saver",
+                         "Normal limita o cache de texturas a 1/4 da RAM. Forte também descarta 2 níveis das texturas, limita o cache a 1/6 da RAM e usa 1 compilação por vez.",
+                         "", false, "1", "Normal", "2", "Forte");
+                  toggle("DM_VK_TEX_SOFT", Area.MEMORY, "Texturas suaves",
+                         "Texturas grandes ficam sem o nível mais fino: menos memória, textura um pouco mais macia.", "", false);
+                  choice("DM_VK_TEX_SOFT_LEVELS", Area.MEMORY, "Níveis das texturas suaves",
+                         "Quantos dos níveis mais finos ficam de fora (1 a 3).", "Quanto mais níveis, mais macia a textura.", false,
+                         "1", "1 nível", "2", "2 níveis", "3", "3 níveis");
+                  choice("DM_VK_IMG_LIMIT_MB", Area.MEMORY, "Limite do cache de texturas (MiB)",
+                         "Substitui o limite medido automaticamente.", "Um limite alto demais deixa o Android matar o jogo.", false,
+                         "768", "768", "1024", "1024", "1536", "1536", "2048", "2048", "3072", "3072", "4096", "4096");
+                  toggle("DM_VK_IMG_PSI", Area.MEMORY, "Guarda contra pressão de memória",
+                         "O cache de texturas diminui sozinho quando o sistema está com pouca memória.", "", false);
+                  toggle("DM_OOT_TEXTURE_POOL_X2", Area.MEMORY, "Pool de texturas em dobro",
+                         "Dobra a memória gráfica inicial do jogo.", "Gasta muita memória: evite em 8 GB.", true);
+                  toggle("DM_OOT_MAX_RESOLUTION", Area.MEMORY, "Resolução 3D máxima",
+                         "Força a resolução 3D completa do modo e liga o pool de texturas em dobro.", "Gasta muita memória: evite em 8 GB.", true);
+
+                  // ---------------- Jogo
+                  choice("DM_AUDIO_VOLUME", Area.GAME, "Volume do áudio",
+                         "Ganho de saída do host, de 0 a 100.", "", false,
+                         "100", "100%", "75", "75%", "50", "50%", "25", "25%", "0", "Mudo");
+
+                  // ---------------- Perfis
+                  PROFILES.add(profile("performance", "Performance",
+                      "Pensado para 8 GB: resolução baixa, sem vegetação, cenário curto, RAM saver forte, 30 fps. Visual bem mais feio.",
+                      "DM_WINDOW_SIZE=1280x720", "DM_RENDER_SCALE=0.46875", "DM_VK_NDSR=1", "DM_FPS_TARGET=30",
+                      "DM_OOT_DRAW_DISTANCE=80", "DM_OOT_FOG_AT_CUT=2", "DM_OOT_FOLIAGE_DISTANCE=35", "DM_OOT_LOD_SCALE=0.5",
+                      "DM_OOT_SHADOW_RANGE=100", "DM_VK_VEGETATION=0",
+                      "DM_MEM_FILEBACK=1", "DM_MEM_FILEBACK_KINDS=shader,texture", "DM_VK_RAM_SAVER=2", "DM_VK_TEX_SOFT=1",
+                      "DM_VK_TEX_SOFT_LEVELS=2", "DM_VK_IMG_LIMIT_MB=1024", "DM_VK_PSO_ASYNC=2", "DM_VK_PSO_SLOTS=1"));
+                  PROFILES.add(profile("economy", "Economia extrema de RAM",
+                      "Último recurso se o Android ainda fecha o jogo: 360p, tudo curto, texturas bem macias. O visual fica muito pobre.",
+                      "DM_WINDOW_SIZE=1280x720", "DM_RENDER_SCALE=0.3125", "DM_VK_NDSR=1", "DM_FPS_TARGET=30",
+                      "DM_OOT_DRAW_DISTANCE=40", "DM_OOT_FOG_AT_CUT=3", "DM_OOT_FOLIAGE_DISTANCE=25", "DM_OOT_LOD_SCALE=0.3",
+                      "DM_OOT_SHADOW_RANGE=50", "DM_VK_VEGETATION=0",
+                      "DM_MEM_FILEBACK=1", "DM_MEM_FILEBACK_KINDS=shader,texture", "DM_VK_RAM_SAVER=2", "DM_VK_TEX_SOFT=1",
+                      "DM_VK_TEX_SOFT_LEVELS=3", "DM_VK_IMG_LIMIT_MB=768", "DM_VK_PSO_ASYNC=1", "DM_VK_PSO_SLOTS=1"));
+                  PROFILES.add(profile("balanced", "Equilibrado",
+                      "1080p, cenário médio, RAM saver normal. Tende a precisar de mais que 8 GB.",
+                      "DM_WINDOW_SIZE=1920x1080", "DM_VK_NDSR=4", "DM_FPS_TARGET=30",
+                      "DM_OOT_DRAW_DISTANCE=150", "DM_OOT_FOG_AT_CUT=1", "DM_OOT_FOLIAGE_DISTANCE=50", "DM_OOT_LOD_SCALE=0.75",
+                      "DM_OOT_SHADOW_RANGE=200",
+                      "DM_MEM_FILEBACK=1", "DM_MEM_FILEBACK_KINDS=shader,texture", "DM_VK_RAM_SAVER=1", "DM_VK_TEX_SOFT=1",
+                      "DM_VK_TEX_SOFT_LEVELS=1", "DM_VK_IMG_LIMIT_MB=2048", "DM_VK_PSO_ASYNC=2", "DM_VK_PSO_SLOTS=2"));
+                  PROFILES.add(profile("quality", "Qualidade",
+                      "1080p com o padrão do jogo nas distâncias. Pensado para celulares de 12 GB ou mais; em 8 GB o Android deve fechar o jogo.",
+                      "DM_WINDOW_SIZE=1920x1080", "DM_VK_NDSR=4", "DM_VK_PSO_ASYNC=2"));
+                  PROFILES.add(profile("default", "Padrão do host", "Não grava nenhuma chave: vale o que o Banana Native decidir."));
+              }
+
+              private static Profile profile(String id, String name, String summary, String... kv) {
+                  Map<String, String> m = new LinkedHashMap<>();
+                  for (String s : kv) {
+                      int eq = s.indexOf('=');
+                      m.put(s.substring(0, eq), s.substring(eq + 1));
+                  }
+                  return new Profile(id, name, summary, m);
+              }
+
+              public static List<Option> options() { return Collections.unmodifiableList(OPTIONS); }
+              public static List<Profile> profiles() { return Collections.unmodifiableList(PROFILES); }
+              public static Option find(String key) { return BY_KEY.get(key); }
+
+              public static Profile profile(String id) {
+                  for (Profile p : PROFILES) if (p.id.equals(id)) return p;
+                  return null;
+              }
+          }
+          '@ | Set-Content -Path 'project/app/src/main/java/app/ootcompanion/core/Catalog.java' -Encoding utf8NoBOM
+
+          New-Item -ItemType Directory -Force (Split-Path -Parent 'project/app/src/main/java/app/ootcompanion/core/EnvFile.java') | Out-Null
+          @'
+          package app.ootcompanion.core;
+
+          import java.util.ArrayList;
+          import java.util.LinkedHashMap;
+          import java.util.List;
+          import java.util.Map;
+
+          /** Leitura e escrita do env.txt (uma chave KEY=VALOR por linha) e validacao das opcoes. */
+          public final class EnvFile {
+              private EnvFile() {}
+
+              public static final class Parsed {
+                  public final Map<String, String> values = new LinkedHashMap<>();
+                  public final List<String> unknownKeys = new ArrayList<>();
+                  public final List<String> badLines = new ArrayList<>();
+              }
+
+              /** Gera o texto na ordem do catalogo; chaves sem valor nao sao gravadas. */
+              public static String toText(Map<String, String> values, String profileName) {
+                  StringBuilder sb = new StringBuilder();
+                  sb.append("# OoT Companion - perfil: ").append(profileName == null ? "personalizado" : profileName).append('\n');
+                  for (Catalog.Option o : Catalog.options()) {
+                      String v = values.get(o.key);
+                      if (v != null && !v.isEmpty()) sb.append(o.key).append('=').append(v).append('\n');
+                  }
+                  return sb.toString();
+              }
+
+              public static Parsed parse(String text) {
+                  Parsed p = new Parsed();
+                  if (text == null) return p;
+                  for (String raw : text.split("\\r?\\n")) {
+                      String line = raw.trim();
+                      if (line.isEmpty() || line.startsWith("#")) continue;
+                      int eq = line.indexOf('=');
+                      if (eq <= 0) { p.badLines.add(line); continue; }
+                      String k = line.substring(0, eq).trim();
+                      String v = line.substring(eq + 1).trim();
+                      Catalog.Option o = Catalog.find(k);
+                      if (o == null) { p.unknownKeys.add(k); continue; }
+                      if (!o.accepts(v)) { p.badLines.add(line); continue; }
+                      if (!v.isEmpty()) p.values.put(k, v);
+                  }
+                  return p;
+              }
+
+              /** Avisos sobre combinacoes que nao funcionam ou gastam demais para a RAM do aparelho (0 = desconhecida). */
+              public static List<String> validate(Map<String, String> v, long deviceRamMb) {
+                  List<String> w = new ArrayList<>();
+                  if (has(v, "DM_OOT_FOG_AT_CUT") && !has(v, "DM_OOT_DRAW_DISTANCE"))
+                      w.add("A neblina no corte só vale com a distância de desenho definida.");
+                  if (has(v, "DM_VK_RAM_SAVER") && "0".equals(v.get("DM_MEM_FILEBACK")))
+                      w.add("O RAM saver precisa da memória apoiada em arquivo ligada.");
+                  if (has(v, "DM_VK_TEX_SOFT_LEVELS") && "0".equals(v.get("DM_VK_TEX_SOFT")))
+                      w.add("Os níveis das texturas suaves não valem com as texturas suaves desligadas.");
+                  boolean small = deviceRamMb > 0 && deviceRamMb < 11000;
+                  if (small) {
+                      if ("1".equals(v.get("DM_OOT_TEXTURE_POOL_X2"))) w.add("Pool de texturas em dobro gasta muita memória e este aparelho tem menos de 12 GB.");
+                      if ("1".equals(v.get("DM_OOT_MAX_RESOLUTION"))) w.add("Resolução 3D máxima gasta muita memória e este aparelho tem menos de 12 GB.");
+                      if ("2560x1440".equals(v.get("DM_WINDOW_SIZE"))) w.add("1440p num aparelho com menos de 12 GB provavelmente estoura a memória.");
+                      try {
+                          if (has(v, "DM_VK_IMG_LIMIT_MB") && Integer.parseInt(v.get("DM_VK_IMG_LIMIT_MB")) > 3072)
+                              w.add("Cache de texturas acima de 3072 MiB deixa o Android matar o jogo em aparelhos de 8 GB.");
+                      } catch (NumberFormatException ignored) { }
+                  }
+                  for (Map.Entry<String, String> e : v.entrySet()) {
+                      Catalog.Option o = Catalog.find(e.getKey());
+                      if (o == null) w.add("Chave desconhecida: " + e.getKey());
+                      else if (!e.getValue().isEmpty() && !o.accepts(e.getValue())) w.add("Valor inválido em " + e.getKey() + ": " + e.getValue());
+                  }
+                  return w;
+              }
+
+              private static boolean has(Map<String, String> v, String k) {
+                  String x = v.get(k);
+                  return x != null && !x.isEmpty();
+              }
+
+              /** Aplica um perfil: zera tudo que o catalogo gerencia e grava so os valores do perfil. */
+              public static Map<String, String> applyProfile(Catalog.Profile p) {
+                  Map<String, String> m = new LinkedHashMap<>();
+                  for (Map.Entry<String, String> e : p.values.entrySet()) m.put(e.getKey(), e.getValue());
+                  return m;
+              }
+
+              /** Id do perfil cujos valores sao exatamente os atuais, ou null se for personalizado. */
+              public static String matchProfile(Map<String, String> v) {
+                  Map<String, String> cur = new LinkedHashMap<>();
+                  for (Map.Entry<String, String> e : v.entrySet()) if (e.getValue() != null && !e.getValue().isEmpty()) cur.put(e.getKey(), e.getValue());
+                  for (Catalog.Profile p : Catalog.profiles()) if (p.values.equals(cur)) return p.id;
+                  return null;
+              }
+          }
+          '@ | Set-Content -Path 'project/app/src/main/java/app/ootcompanion/core/EnvFile.java' -Encoding utf8NoBOM
+
+          New-Item -ItemType Directory -Force (Split-Path -Parent 'project/app/src/main/java/app/ootcompanion/core/MiniJson.java') | Out-Null
+          @'
+          package app.ootcompanion.core;
+
+          import java.util.ArrayList;
+          import java.util.LinkedHashMap;
+          import java.util.List;
+          import java.util.Map;
+
+          /** Leitor de JSON minimo (sem dependencias), para o meta.json dos pacotes de driver. */
+          public final class MiniJson {
+              private MiniJson() {}
+
+              public static Map<String, Object> parseObject(String text) {
+                  P p = new P(text);
+                  p.ws();
+                  Map<String, Object> m = p.object(0);
+                  p.ws();
+                  if (!p.end()) throw new IllegalArgumentException("texto sobrando depois do objeto JSON");
+                  return m;
+              }
+
+              private static final class P {
+                  final String s;
+                  int i;
+                  P(String s) { this.s = s; }
+
+                  boolean end() { return i >= s.length(); }
+                  void ws() { while (i < s.length() && " \t\r\n".indexOf(s.charAt(i)) >= 0) i++; }
+
+                  char peek() {
+                      if (end()) throw new IllegalArgumentException("fim inesperado do JSON");
+                      return s.charAt(i);
+                  }
+
+                  void expect(char c) {
+                      if (peek() != c) throw new IllegalArgumentException("esperava '" + c + "' na posição " + i);
+                      i++;
+                  }
+
+                  Map<String, Object> object(int depth) {
+                      if (depth > 32) throw new IllegalArgumentException("JSON aninhado demais");
+                      Map<String, Object> m = new LinkedHashMap<>();
+                      expect('{');
+                      ws();
+                      if (peek() == '}') { i++; return m; }
+                      while (true) {
+                          ws();
+                          String k = string();
+                          ws();
+                          expect(':');
+                          ws();
+                          m.put(k, value(depth + 1));
+                          ws();
+                          char c = peek();
+                          i++;
+                          if (c == '}') return m;
+                          if (c != ',') throw new IllegalArgumentException("esperava ',' ou '}' na posição " + (i - 1));
+                      }
+                  }
+
+                  List<Object> array(int depth) {
+                      if (depth > 32) throw new IllegalArgumentException("JSON aninhado demais");
+                      List<Object> l = new ArrayList<>();
+                      expect('[');
+                      ws();
+                      if (peek() == ']') { i++; return l; }
+                      while (true) {
+                          ws();
+                          l.add(value(depth + 1));
+                          ws();
+                          char c = peek();
+                          i++;
+                          if (c == ']') return l;
+                          if (c != ',') throw new IllegalArgumentException("esperava ',' ou ']' na posição " + (i - 1));
+                      }
+                  }
+
+                  Object value(int depth) {
+                      char c = peek();
+                      if (c == '{') return object(depth);
+                      if (c == '[') return array(depth);
+                      if (c == '"') return string();
+                      if (s.startsWith("true", i)) { i += 4; return Boolean.TRUE; }
+                      if (s.startsWith("false", i)) { i += 5; return Boolean.FALSE; }
+                      if (s.startsWith("null", i)) { i += 4; return null; }
+                      return number();
+                  }
+
+                  Object number() {
+                      int st = i;
+                      if (!end() && (peek() == '-' || peek() == '+')) i++;
+                      while (!end() && "0123456789.eE+-".indexOf(peek()) >= 0) i++;
+                      String t = s.substring(st, i);
+                      if (t.isEmpty() || "-".equals(t) || "+".equals(t)) throw new IllegalArgumentException("valor inválido na posição " + st);
+                      try {
+                          if (t.indexOf('.') < 0 && t.indexOf('e') < 0 && t.indexOf('E') < 0) return Long.parseLong(t);
+                          return Double.parseDouble(t);
+                      } catch (NumberFormatException e) {
+                          throw new IllegalArgumentException("número inválido: " + t);
+                      }
+                  }
+
+                  String string() {
+                      expect('"');
+                      StringBuilder b = new StringBuilder();
+                      while (true) {
+                          if (end()) throw new IllegalArgumentException("texto sem aspas finais");
+                          char c = s.charAt(i++);
+                          if (c == '"') return b.toString();
+                          if (c == '\\') {
+                              if (end()) throw new IllegalArgumentException("escape incompleto");
+                              char e = s.charAt(i++);
+                              switch (e) {
+                                  case '"': b.append('"'); break;
+                                  case '\\': b.append('\\'); break;
+                                  case '/': b.append('/'); break;
+                                  case 'b': b.append('\b'); break;
+                                  case 'f': b.append('\f'); break;
+                                  case 'n': b.append('\n'); break;
+                                  case 'r': b.append('\r'); break;
+                                  case 't': b.append('\t'); break;
+                                  case 'u':
+                                      if (i + 4 > s.length()) throw new IllegalArgumentException("\\u incompleto");
+                                      try { b.append((char) Integer.parseInt(s.substring(i, i + 4), 16)); }
+                                      catch (NumberFormatException ex) { throw new IllegalArgumentException("\\u inválido"); }
+                                      i += 4;
+                                      break;
+                                  default: throw new IllegalArgumentException("escape inválido: \\" + e);
+                              }
+                          } else if (c < 0x20) {
+                              throw new IllegalArgumentException("caractere de controle dentro do texto");
+                          } else {
+                              b.append(c);
+                          }
+                      }
+                  }
+              }
+          }
+          '@ | Set-Content -Path 'project/app/src/main/java/app/ootcompanion/core/MiniJson.java' -Encoding utf8NoBOM
+
+          New-Item -ItemType Directory -Force (Split-Path -Parent 'project/app/src/main/java/app/ootcompanion/core/DriverCheck.java') | Out-Null
+          @'
+          package app.ootcompanion.core;
+
+          import java.io.ByteArrayOutputStream;
+          import java.io.IOException;
+          import java.io.InputStream;
+          import java.security.DigestInputStream;
+          import java.security.MessageDigest;
+          import java.security.NoSuchAlgorithmException;
+          import java.util.ArrayList;
+          import java.util.HashMap;
+          import java.util.List;
+          import java.util.Map;
+          import java.util.regex.Matcher;
+          import java.util.regex.Pattern;
+          import java.util.zip.ZipEntry;
+          import java.util.zip.ZipInputStream;
+
+          /**
+           * Confere um pacote de driver de GPU (.zip com meta.json + biblioteca .so) ANTES de usar.
+           * Regras iguais as que o Banana Native aplica (ate 256 arquivos, ate 512 MB descompactado,
+           * meta.json obrigatorio) mais: biblioteca ARM64, minApi, caminhos suspeitos e hash SHA-256.
+           */
+          public final class DriverCheck {
+              private DriverCheck() {}
+
+              public static final class Limits {
+                  public int maxFiles = 256;
+                  public long maxUnpackedBytes = 512L << 20;
+                  public long maxZipBytes = 512L << 20;
+              }
+
+              public static final class Result {
+                  public boolean ok;
+                  public final List<String> errors = new ArrayList<>();
+                  public final List<String> warnings = new ArrayList<>();
+                  public String name = "", author = "", packageVersion = "", driverVersion = "", libraryName = "";
+                  public long minApi = 0, zipBytes = 0, unpackedBytes = 0;
+                  public int files = 0;
+                  public String sha256 = null;
+              }
+
+              private static final class Counting extends java.io.FilterInputStream {
+                  long count;
+                  Counting(InputStream in) { super(in); }
+                  @Override public int read() throws IOException { int b = super.read(); if (b >= 0) count++; return b; }
+                  @Override public int read(byte[] b, int o, int l) throws IOException { int n = super.read(b, o, l); if (n > 0) count += n; return n; }
+              }
+
+              static boolean suspicious(String n) {
+                  if (n.startsWith("/") || n.startsWith("\\") || n.indexOf(':') >= 0 || n.indexOf('\0') >= 0) return true;
+                  for (String part : n.split("[/\\\\]")) if (part.equals("..")) return true;
+                  return false;
+              }
+
+              private static String hex(byte[] d) {
+                  StringBuilder sb = new StringBuilder();
+                  for (byte b : d) sb.append(String.format("%02x", b & 255));
+                  return sb.toString();
+              }
+
+              private static String base(String n) {
+                  int s = Math.max(n.lastIndexOf('/'), n.lastIndexOf('\\'));
+                  return s >= 0 ? n.substring(s + 1) : n;
+              }
+
+              public static Result inspect(InputStream in, int deviceSdk, Limits lim) throws IOException {
+                  final Result r = new Result();
+                  MessageDigest md;
+                  try { md = MessageDigest.getInstance("SHA-256"); } catch (NoSuchAlgorithmException e) { throw new IllegalStateException(e); }
+                  Counting counting = new Counting(in);
+                  DigestInputStream dis = new DigestInputStream(counting, md);
+                  ZipInputStream zis = new ZipInputStream(dis);
+
+                  String metaText = null;
+                  Map<String, byte[]> heads = new HashMap<>();
+                  byte[] buf = new byte[64 * 1024];
+                  boolean aborted = false;
+                  ZipEntry e;
+                  try {
+                      while ((e = zis.getNextEntry()) != null) {
+                          String name = e.getName();
+                          if (suspicious(name)) { r.errors.add("caminho suspeito dentro do zip: " + name); aborted = true; break; }
+                          if (e.isDirectory()) continue;
+                          if (++r.files > lim.maxFiles) { r.errors.add("mais de " + lim.maxFiles + " arquivos: não é um pacote de driver"); aborted = true; break; }
+
+                          boolean isMeta = name.equals("meta.json") || name.endsWith("/meta.json");
+                          int keep = isMeta ? 64 * 1024 : 32;
+                          ByteArrayOutputStream head = new ByteArrayOutputStream();
+                          int n;
+                          while ((n = zis.read(buf)) > 0) {
+                              r.unpackedBytes += n;
+                              if (r.unpackedBytes > lim.maxUnpackedBytes) {
+                                  r.errors.add("mais de " + (lim.maxUnpackedBytes >> 20) + " MB descompactado: não é um pacote de driver");
+                                  aborted = true;
+                                  break;
+                              }
+                              if (head.size() < keep) head.write(buf, 0, Math.min(n, keep - head.size()));
+                          }
+                          if (aborted) break;
+                          if (isMeta && metaText == null) metaText = new String(head.toByteArray(), "UTF-8");
+                          else heads.put(name, head.toByteArray());
+                      }
+                  } catch (java.util.zip.ZipException ze) {
+                      r.errors.add("o arquivo não é um zip válido: " + ze.getMessage());
+                      aborted = true;
+                  } catch (java.io.EOFException eof) {
+                      r.errors.add("o zip está incompleto (truncado)");
+                      aborted = true;
+                  } catch (RuntimeException re) {
+                      // nomes invalidos, cabecalhos corrompidos etc.: o zip esta danificado
+                      r.errors.add("o zip está corrompido (" + re.getClass().getSimpleName() + ")");
+                      aborted = true;
+                  }
+                  if (!aborted) {
+                      byte[] drain = new byte[64 * 1024];
+                      while (dis.read(drain) >= 0) { /* completa o hash e a contagem */ }
+                      r.sha256 = hex(md.digest());
+                  }
+                  r.zipBytes = counting.count;
+                  if (r.zipBytes > lim.maxZipBytes) r.errors.add("zip maior que " + (lim.maxZipBytes >> 20) + " MB");
+
+                  if (r.files == 0 && r.errors.isEmpty()) r.errors.add("o zip está vazio ou não é um zip");
+                  if (metaText == null) {
+                      if (r.errors.isEmpty() || !aborted) r.errors.add("não há meta.json no zip: não é um pacote de driver");
+                  } else {
+                      readMeta(r, metaText, heads, deviceSdk);
+                  }
+                  if (r.unpackedBytes > 0 && r.zipBytes > 0 && r.unpackedBytes / Math.max(1, r.zipBytes) > 200)
+                      r.warnings.add("taxa de compressão muito alta; confira a origem do arquivo");
+                  r.ok = r.errors.isEmpty();
+                  return r;
+              }
+
+              private static void readMeta(Result r, String text, Map<String, byte[]> heads, int deviceSdk) {
+                  Map<String, Object> m;
+                  try { m = MiniJson.parseObject(text); }
+                  catch (IllegalArgumentException ex) { r.errors.add("meta.json inválido: " + ex.getMessage()); return; }
+
+                  r.name = str(m, "name");
+                  r.author = str(m, "author");
+                  r.packageVersion = str(m, "packageVersion");
+                  r.driverVersion = str(m, "driverVersion");
+                  r.libraryName = str(m, "libraryName");
+                  Object ma = m.get("minApi");
+                  r.minApi = ma instanceof Number ? ((Number) ma).longValue() : 0;
+
+                  if (r.libraryName.isEmpty()) { r.errors.add("meta.json não diz qual é a biblioteca (libraryName)"); return; }
+                  if (r.libraryName.indexOf('/') >= 0 || r.libraryName.indexOf('\\') >= 0 || r.libraryName.contains(".."))
+                      { r.errors.add("libraryName inválido: " + r.libraryName); return; }
+                  if (r.name.isEmpty()) r.warnings.add("meta.json sem nome");
+                  if (r.minApi > deviceSdk) r.errors.add("o driver exige Android API " + r.minApi + " e este aparelho tem API " + deviceSdk);
+
+                  byte[] lib = null;
+                  for (Map.Entry<String, byte[]> en : heads.entrySet())
+                      if (en.getKey().equals(r.libraryName) || base(en.getKey()).equals(r.libraryName)) { lib = en.getValue(); break; }
+                  if (lib == null) { r.errors.add("a biblioteca " + r.libraryName + " não está dentro do zip"); return; }
+                  if (lib.length < 20 || lib[0] != 0x7F || lib[1] != 'E' || lib[2] != 'L' || lib[3] != 'F') {
+                      r.errors.add("a biblioteca não é um arquivo ELF");
+                  } else {
+                      boolean is64 = lib[4] == 2, little = lib[5] == 1;
+                      int machine = (lib[18] & 255) | ((lib[19] & 255) << 8);
+                      if (!is64 || !little || machine != 0xB7) r.errors.add("a biblioteca não é ARM64 (AArch64); este aparelho precisa de ARM64");
+                  }
+                  Matcher v = Pattern.compile("Vulkan\\s+(\\d+)\\.(\\d+)").matcher(r.driverVersion);
+                  if (v.find()) {
+                      int major = Integer.parseInt(v.group(1)), minor = Integer.parseInt(v.group(2));
+                      if (major < 1 || (major == 1 && minor < 3)) r.warnings.add("o driver diz Vulkan " + major + "." + minor + "; o host exige Vulkan 1.3");
+                  } else {
+                      r.warnings.add("a versão do Vulkan não consta em driverVersion; confirme que o driver é Vulkan 1.3 ou mais novo");
+                  }
+              }
+
+              private static String str(Map<String, Object> m, String k) {
+                  Object o = m.get(k);
+                  return o == null ? "" : String.valueOf(o);
+              }
+          }
+          '@ | Set-Content -Path 'project/app/src/main/java/app/ootcompanion/core/DriverCheck.java' -Encoding utf8NoBOM
+
+          New-Item -ItemType Directory -Force (Split-Path -Parent 'project/app/src/main/java/app/ootcompanion/core/Readiness.java') | Out-Null
+          @'
+          package app.ootcompanion.core;
+
+          import java.util.ArrayList;
+          import java.util.List;
+          import java.util.Locale;
+
+          /** Prontidao do aparelho para o Ocarina of Time via Banana Native (numeros do host e do catalogo dele). */
+          public final class Readiness {
+              private Readiness() {}
+
+              public enum Status { PASS, WARN, FAIL, UNKNOWN }
+              public enum Verdict { NEED_DATA, BLOCKED, MAYBE, READY }
+
+              public static final class Input {
+                  public long totalRamMb, availRamMb, freeStorageMb;
+                  public int sdk;
+                  public long vulkanVersion = -1;      // VK_MAKE_VERSION, -1 = nao informado
+                  public String hardware = "", model = "";
+                  public boolean lowMemory;
+              }
+
+              public static final class Row {
+                  public final String name, detail;
+                  public final Status status;
+                  public final boolean required;
+                  Row(String name, Status status, String detail, boolean required) { this.name = name; this.status = status; this.detail = detail; this.required = required; }
+              }
+
+              public static final class Report {
+                  public final List<Row> rows = new ArrayList<>();
+                  public Verdict verdict = Verdict.NEED_DATA;
+                  public String summary = "";
+                  public String recommendedProfile = "performance";
+                  public boolean isS24Fe;
+              }
+
+              public static final long RAM_COMFORT_MB = 11500;   // celulares de 12 GB (como o catalogo do Banana pede p/ jogos pesados)
+              public static final long RAM_MIN_MB = 7000;        // abaixo disso nao ha como
+
+              public static Report evaluate(Input in) {
+                  Report r = new Report();
+                  String model = in.model == null ? "" : in.model.toUpperCase(Locale.ROOT);
+                  r.isS24Fe = model.startsWith("SM-S721");
+                  String hw = in.hardware == null ? "" : in.hardware.toLowerCase(Locale.ROOT);
+                  boolean exynos = hw.contains("s5e") || hw.contains("exynos") || r.isS24Fe;
+
+                  // RAM total (obrigatorio)
+                  if (in.totalRamMb <= 0) r.rows.add(new Row("RAM total", Status.UNKNOWN, "não foi possível ler", true));
+                  else if (in.totalRamMb >= RAM_COMFORT_MB) r.rows.add(new Row("RAM total", Status.PASS, in.totalRamMb + " MB (o ideal para jogos pesados é 12 GB ou mais)", true));
+                  else if (in.totalRamMb >= RAM_MIN_MB) r.rows.add(new Row("RAM total", Status.WARN,
+                          in.totalRamMb + " MB: o jogo pede um heap de 6,2 GiB e o Android reserva uma parte; só cabe com o perfil Performance e ninguém mediu o Ocarina em 8 GB", true));
+                  else r.rows.add(new Row("RAM total", Status.FAIL, in.totalRamMb + " MB: abaixo do mínimo plausível (" + RAM_MIN_MB + " MB)", true));
+
+                  // RAM livre agora
+                  if (in.availRamMb <= 0) r.rows.add(new Row("RAM livre agora", Status.UNKNOWN, "não foi possível ler", false));
+                  else if (in.availRamMb >= 4000) r.rows.add(new Row("RAM livre agora", Status.PASS, in.availRamMb + " MB livres", false));
+                  else r.rows.add(new Row("RAM livre agora", Status.WARN, in.availRamMb + " MB livres: feche os apps em segundo plano antes de jogar" + (in.lowMemory ? " (o sistema já está com pouca memória)" : ""), false));
+
+                  // Android (obrigatorio): o Banana Native exige Android 13
+                  if (in.sdk >= 33) r.rows.add(new Row("Android", Status.PASS, "API " + in.sdk, true));
+                  else if (in.sdk <= 0) r.rows.add(new Row("Android", Status.UNKNOWN, "versão desconhecida", true));
+                  else r.rows.add(new Row("Android", Status.FAIL, "API " + in.sdk + ": o Banana Native exige Android 13 (API 33) ou mais novo", true));
+
+                  // Vulkan do sistema (obrigatorio saber)
+                  if (in.vulkanVersion < 0) r.rows.add(new Row("Vulkan do sistema", Status.UNKNOWN, "não informado pelo aparelho", false));
+                  else {
+                      long major = in.vulkanVersion >> 22, minor = (in.vulkanVersion >> 12) & 0x3FF;
+                      String v = major + "." + minor;
+                      if (major > 1 || (major == 1 && minor >= 3)) r.rows.add(new Row("Vulkan do sistema", Status.PASS, "Vulkan " + v, false));
+                      else r.rows.add(new Row("Vulkan do sistema", Status.WARN, "Vulkan " + v + ": o host exige 1.3; use um driver personalizado (aba Drivers)", false));
+                  }
+
+                  // GPU
+                  if (exynos) r.rows.add(new Row("GPU", Status.WARN,
+                          "Samsung Xclipse (Exynos): lê texturas BC, mas o Banana Native é focado em Adreno; o RADV para Xclipse (aba Drivers) é o caminho", false));
+
+                  // Armazenamento
+                  if (in.freeStorageMb <= 0) r.rows.add(new Row("Armazenamento livre", Status.UNKNOWN, "não foi possível ler", false));
+                  else if (in.freeStorageMb >= 60 * 1024) r.rows.add(new Row("Armazenamento livre", Status.PASS, (in.freeStorageMb / 1024) + " GB livres", false));
+                  else r.rows.add(new Row("Armazenamento livre", Status.WARN, (in.freeStorageMb / 1024) + " GB livres; preparar o jogo precisa de uns 2x o tamanho dele mais 10 GB (estimativa do nxnative)", false));
+
+                  boolean reqFail = false, reqUnknown = false, anyWarn = false;
+                  for (Row row : r.rows) {
+                      if (row.required && row.status == Status.FAIL) reqFail = true;
+                      if (row.required && row.status == Status.UNKNOWN) reqUnknown = true;
+                      if (row.status == Status.WARN) anyWarn = true;
+                  }
+                  if (reqFail) { r.verdict = Verdict.BLOCKED; r.summary = "BLOQUEADO: o aparelho não atende um requisito obrigatório."; }
+                  else if (reqUnknown) { r.verdict = Verdict.NEED_DATA; r.summary = "FALTAM MEDIDAS: não deu para ler algum requisito obrigatório."; }
+                  else if (anyWarn) { r.verdict = Verdict.MAYBE; r.summary = "POSSÍVEL, COM RESSALVAS: veja os avisos; use o perfil recomendado."; }
+                  else { r.verdict = Verdict.READY; r.summary = "PRONTO PARA TENTAR (isso não garante que o jogo rode bem)."; }
+
+                  if (in.totalRamMb > 0 && in.totalRamMb < RAM_MIN_MB + 250) r.recommendedProfile = "economy";   // abaixo de ~7,2 GB
+                  else if (in.totalRamMb > 0 && in.totalRamMb < RAM_COMFORT_MB) r.recommendedProfile = "performance";
+                  else if (in.totalRamMb >= RAM_COMFORT_MB) r.recommendedProfile = "balanced";
+                  else r.recommendedProfile = "performance";
+                  return r;
+              }
+          }
+          '@ | Set-Content -Path 'project/app/src/main/java/app/ootcompanion/core/Readiness.java' -Encoding utf8NoBOM
+
+      - name: Escrever o projeto (interface e testes)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force (Split-Path -Parent 'project/app/src/main/java/app/ootcompanion/MainActivity.java') | Out-Null
+          @'
+          package app.ootcompanion;
+
+          import android.app.Activity;
+          import android.app.ActivityManager;
+          import android.content.ClipData;
+          import android.content.ClipboardManager;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.content.pm.FeatureInfo;
+          import android.content.pm.PackageManager;
+          import android.graphics.Color;
+          import android.graphics.Typeface;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.Environment;
+          import android.os.StatFs;
+          import android.util.TypedValue;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.widget.AdapterView;
+          import android.widget.ArrayAdapter;
+          import android.widget.Button;
+          import android.widget.HorizontalScrollView;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widget.Spinner;
+          import android.widget.TextView;
+          import android.widget.Toast;
+
+          import app.ootcompanion.core.Catalog;
+          import app.ootcompanion.core.DriverCheck;
+          import app.ootcompanion.core.EnvFile;
+          import app.ootcompanion.core.Readiness;
+
+          import java.io.BufferedReader;
+          import java.io.FileReader;
+          import java.io.InputStream;
+          import java.util.ArrayList;
+          import java.util.LinkedHashMap;
+          import java.util.List;
+          import java.util.Map;
+
+          /** Companheiro do Banana Native para o Ocarina of Time: prontidao, perfis/opcoes e conferencia de drivers. */
+          public class MainActivity extends Activity {
+              private static final int REQ_DRIVER = 41;
+              private static final String BANANA = "dev.bananative.app";
+              private static final String OFFICIAL = "git.eden-emu.dev/Wick3dPhant0m/BananaNative/releases";
+              private static final int GREEN = 0xFF4CAF50, AMBER = 0xFFFFC107, RED = 0xFFF44336, GREY = 0xFF9E9E9E, WHITE = 0xFFFFFFFF;
+
+              private SharedPreferences prefs;
+              private LinearLayout content;
+              private final Map<String, String> values = new LinkedHashMap<>();
+              private Readiness.Report readiness;
+              private long deviceRamMb;
+              private boolean building;
+              private TextView driverOut;
+
+              @Override
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  prefs = getSharedPreferences("oot", MODE_PRIVATE);
+                  readiness = Readiness.evaluate(collect());
+                  deviceRamMb = readiness.rows.isEmpty() ? 0 : collect().totalRamMb;
+
+                  String saved = prefs.getString("env", null);
+                  if (saved != null) {
+                      values.putAll(EnvFile.parse(saved).values);
+                  } else {
+                      // primeira abertura: ja aplica o perfil recomendado para este aparelho
+                      values.putAll(EnvFile.applyProfile(Catalog.profile(readiness.recommendedProfile)));
+                      save();
+                  }
+
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setBackgroundColor(0xFF101820);
+
+                  HorizontalScrollView bar = new HorizontalScrollView(this);
+                  LinearLayout tabs = new LinearLayout(this);
+                  tabs.setOrientation(LinearLayout.HORIZONTAL);
+                  tabs.setPadding(dp(8), dp(30), dp(8), dp(4));
+                  tabs.addView(tabButton("Prontidão", new View.OnClickListener() { public void onClick(View v) { showReadiness(); } }));
+                  tabs.addView(tabButton("Perfis e opções", new View.OnClickListener() { public void onClick(View v) { showProfiles(); } }));
+                  tabs.addView(tabButton("Drivers", new View.OnClickListener() { public void onClick(View v) { showDrivers(); } }));
+                  tabs.addView(tabButton("Banana Native", new View.OnClickListener() { public void onClick(View v) { showBanana(); } }));
+                  bar.addView(tabs);
+                  root.addView(bar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+                  ScrollView scroll = new ScrollView(this);
+                  content = new LinearLayout(this);
+                  content.setOrientation(LinearLayout.VERTICAL);
+                  content.setPadding(dp(16), dp(8), dp(16), dp(32));
+                  scroll.addView(content);
+                  root.addView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+                  setContentView(root);
+
+                  showReadiness();
+              }
+
+              // ------------------------------------------------------------------ utilidades
+              private int dp(int v) { return (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics()); }
+
+              private TextView text(String s, int sp, boolean bold, int color) {
+                  TextView t = new TextView(this);
+                  t.setText(s);
+                  t.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
+                  t.setTextColor(color);
+                  if (bold) t.setTypeface(Typeface.DEFAULT_BOLD);
+                  t.setPadding(0, dp(4), 0, dp(4));
+                  return t;
+              }
+
+              private Button tabButton(String label, View.OnClickListener l) {
+                  Button bt = new Button(this);
+                  bt.setText(label);
+                  bt.setAllCaps(false);
+                  bt.setOnClickListener(l);
+                  return bt;
+              }
+
+              private Button action(String label, View.OnClickListener l) {
+                  Button bt = tabButton(label, l);
+                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                  lp.topMargin = dp(8);
+                  bt.setLayoutParams(lp);
+                  return bt;
+              }
+
+              private void page(String title, String intro) {
+                  content.removeAllViews();
+                  content.addView(text(title, 22, true, WHITE));
+                  if (intro != null) content.addView(text(intro, 14, false, 0xFFB0BEC5));
+              }
+
+              private int colorOf(Readiness.Status s) {
+                  switch (s) {
+                      case PASS: return GREEN;
+                      case WARN: return AMBER;
+                      case FAIL: return RED;
+                      default: return GREY;
+                  }
+              }
+
+              private String tag(Readiness.Status s) {
+                  switch (s) {
+                      case PASS: return "[OK] ";
+                      case WARN: return "[!] ";
+                      case FAIL: return "[X] ";
+                      default: return "[?] ";
+                  }
+              }
+
+              private void save() {
+                  Catalog.Profile cur = null;
+                  String id = EnvFile.matchProfile(values);
+                  if (id != null) cur = Catalog.profile(id);
+                  prefs.edit().putString("env", EnvFile.toText(values, cur == null ? null : cur.name)).apply();
+              }
+
+              private String currentEnvText() {
+                  String id = EnvFile.matchProfile(values);
+                  return EnvFile.toText(values, id == null ? null : Catalog.profile(id).name);
+              }
+
+              // ------------------------------------------------------------------ medidas do aparelho
+              private Readiness.Input collect() {
+                  Readiness.Input in = new Readiness.Input();
+                  try {
+                      ActivityManager am = (ActivityManager) getSystemService(ACTIVITY_SERVICE);
+                      ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
+                      am.getMemoryInfo(mi);
+                      in.totalRamMb = mi.totalMem >> 20;
+                      in.availRamMb = mi.availMem >> 20;
+                      in.lowMemory = mi.lowMemory;
+                  } catch (Exception ignored) { }
+                  long ma = memAvailableMb();
+                  if (ma > 0) in.availRamMb = ma;
+                  in.sdk = Build.VERSION.SDK_INT;
+                  in.model = Build.MODEL == null ? "" : Build.MODEL;
+                  in.hardware = (Build.HARDWARE == null ? "" : Build.HARDWARE) + (Build.VERSION.SDK_INT >= 31 && Build.SOC_MODEL != null ? " " + Build.SOC_MODEL : "");
+                  try {
+                      FeatureInfo[] fs = getPackageManager().getSystemAvailableFeatures();
+                      if (fs != null) for (FeatureInfo f : fs) if (f != null && "android.hardware.vulkan.version".equals(f.name)) in.vulkanVersion = f.version;
+                  } catch (Exception ignored) { }
+                  try {
+                      StatFs st = new StatFs(Environment.getDataDirectory().getPath());
+                      in.freeStorageMb = st.getAvailableBytes() >> 20;
+                  } catch (Exception ignored) { }
+                  return in;
+              }
+
+              private long memAvailableMb() {
+                  try (BufferedReader r = new BufferedReader(new FileReader("/proc/meminfo"))) {
+                      String line;
+                      while ((line = r.readLine()) != null) {
+                          if (line.startsWith("MemAvailable:")) {
+                              String[] p = line.trim().split("\\s+");
+                              return Long.parseLong(p[1]) / 1024;
+                          }
+                      }
+                  } catch (Exception ignored) { }
+                  return 0;
+              }
+
+              // ------------------------------------------------------------------ Prontidão
+              private void showReadiness() {
+                  readiness = Readiness.evaluate(collect());
+                  page("Prontidão do aparelho", "Modelo: " + Build.MODEL + (readiness.isS24Fe ? "  (Galaxy S24 FE reconhecido)" : "")
+                          + "\nOs requisitos vêm do Banana Native e do host do jogo; o Ocarina ainda é \"bring-up\" e não tem requisito de RAM medido.");
+
+                  int vc = readiness.verdict == Readiness.Verdict.READY ? GREEN : readiness.verdict == Readiness.Verdict.BLOCKED ? RED
+                          : readiness.verdict == Readiness.Verdict.MAYBE ? AMBER : GREY;
+                  content.addView(text(readiness.summary, 17, true, vc));
+                  for (Readiness.Row r : readiness.rows) {
+                      content.addView(text(tag(r.status) + r.name + (r.required ? "  (obrigatório)" : ""), 16, true, colorOf(r.status)));
+                      content.addView(text(r.detail, 13, false, 0xFFCFD8DC));
+                  }
+                  final Catalog.Profile rec = Catalog.profile(readiness.recommendedProfile);
+                  content.addView(text("Perfil recomendado: " + rec.name, 16, true, WHITE));
+                  content.addView(text(rec.summary, 13, false, 0xFFCFD8DC));
+                  content.addView(action("Aplicar o perfil recomendado", new View.OnClickListener() {
+                      public void onClick(View v) {
+                          values.clear();
+                          values.putAll(EnvFile.applyProfile(rec));
+                          save();
+                          Toast.makeText(MainActivity.this, "Perfil aplicado: " + rec.name, Toast.LENGTH_SHORT).show();
+                          showProfiles();
+                      }
+                  }));
+                  content.addView(action("Atualizar medidas", new View.OnClickListener() { public void onClick(View v) { showReadiness(); } }));
+              }
+
+              // ------------------------------------------------------------------ Perfis e opções
+              private void showProfiles() {
+                  page("Perfis e opções", "Escolha um perfil ou ajuste cada opção. Depois copie o env.txt e aplique no Banana Native (aba Banana Native explica como).");
+                  building = true;
+
+                  final List<Catalog.Profile> ps = Catalog.profiles();
+                  List<String> names = new ArrayList<>();
+                  for (Catalog.Profile p : ps) names.add(p.name);
+                  names.add("Personalizado");
+                  final Spinner ps1 = new Spinner(this);
+                  ps1.setAdapter(spinnerAdapter(names.toArray(new String[0])));
+                  String cur = EnvFile.matchProfile(values);
+                  int sel = names.size() - 1;
+                  for (int i = 0; i < ps.size(); i++) if (ps.get(i).id.equals(cur)) sel = i;
+                  ps1.setSelection(sel);
+                  content.addView(ps1);
+                  final TextView summary = text(sel < ps.size() ? ps.get(sel).summary : "Combinação própria de opções.", 13, false, 0xFFCFD8DC);
+                  content.addView(summary);
+                  ps1.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+                      public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
+                          if (building || pos >= ps.size()) return;
+                          Catalog.Profile pr = ps.get(pos);
+                          if (pr.id.equals(EnvFile.matchProfile(values))) return;
+                          values.clear();
+                          values.putAll(EnvFile.applyProfile(pr));
+                          save();
+                          showProfiles();
+                      }
+                      public void onNothingSelected(AdapterView<?> p) { }
+                  });
+
+                  List<String> warns = EnvFile.validate(values, deviceRamMb);
+                  for (String w : warns) content.addView(text("Atenção: " + w, 13, true, AMBER));
+
+                  Catalog.Area last = null;
+                  for (final Catalog.Option o : Catalog.options()) {
+                      if (o.area != last) { last = o.area; content.addView(text(o.area.title, 18, true, 0xFF80CBC4)); }
+                      content.addView(text(o.label + (o.restart ? "  (reinicia o jogo)" : "") + (o.inferred ? "  (experimental)" : ""), 15, true, WHITE));
+                      content.addView(text(o.help, 12, false, 0xFFB0BEC5));
+                      Spinner sp = new Spinner(this);
+                      sp.setAdapter(spinnerAdapter(o.labels));
+                      sp.setSelection(o.indexOf(values.get(o.key)));
+                      sp.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+                          public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
+                              if (building) return;
+                              String nv = o.values[pos];
+                              String old = values.get(o.key) == null ? "" : values.get(o.key);
+                              if (nv.equals(old)) return;
+                              if (nv.isEmpty()) values.remove(o.key); else values.put(o.key, nv);
+                              save();
+                              showProfiles();
+                          }
+                          public void onNothingSelected(AdapterView<?> p) { }
+                      });
+                      content.addView(sp);
+                      String cv = values.get(o.key);
+                      if (cv != null && !cv.isEmpty() && !o.warn.isEmpty()) content.addView(text(o.warn, 12, false, AMBER));
+                  }
+
+                  content.addView(text("env.txt atual", 18, true, 0xFF80CBC4));
+                  content.addView(text(currentEnvText(), 12, false, 0xFFE0E0E0));
+                  content.addView(action("Copiar env.txt", new View.OnClickListener() {
+                      public void onClick(View v) {
+                          ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                          cm.setPrimaryClip(ClipData.newPlainText("env.txt", currentEnvText()));
+                          Toast.makeText(MainActivity.this, "env.txt copiado", Toast.LENGTH_SHORT).show();
+                      }
+                  }));
+                  content.addView(action("Compartilhar env.txt", new View.OnClickListener() {
+                      public void onClick(View v) {
+                          Intent i = new Intent(Intent.ACTION_SEND);
+                          i.setType("text/plain");
+                          i.putExtra(Intent.EXTRA_TEXT, currentEnvText());
+                          startActivity(Intent.createChooser(i, "Compartilhar env.txt"));
+                      }
+                  }));
+                  content.addView(action("Colar env.txt da área de transferência", new View.OnClickListener() {
+                      public void onClick(View v) {
+                          ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                          ClipData cd = cm.getPrimaryClip();
+                          if (cd == null || cd.getItemCount() == 0) { Toast.makeText(MainActivity.this, "Área de transferência vazia", Toast.LENGTH_SHORT).show(); return; }
+                          EnvFile.Parsed pa = EnvFile.parse(String.valueOf(cd.getItemAt(0).coerceToText(MainActivity.this)));
+                          values.clear();
+                          values.putAll(pa.values);
+                          save();
+                          Toast.makeText(MainActivity.this, pa.values.size() + " opções lidas; ignoradas: " + (pa.unknownKeys.size() + pa.badLines.size()), Toast.LENGTH_LONG).show();
+                          showProfiles();
+                      }
+                  }));
+                  building = false;
+              }
+
+              private ArrayAdapter<String> spinnerAdapter(String[] items) {
+                  ArrayAdapter<String> a = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, items);
+                  a.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+                  return a;
+              }
+
+              // ------------------------------------------------------------------ Drivers
+              private void showDrivers() {
+                  page("Drivers de GPU", "Confere um pacote de driver (.zip) antes de você importá-lo no Banana Native: meta.json, biblioteca ARM64, versão do Android, "
+                          + "limites de tamanho e o hash SHA-256. Nada é instalado nem executado aqui.");
+                  content.addView(action("Escolher um driver (.zip)", new View.OnClickListener() {
+                      public void onClick(View v) {
+                          Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                          i.addCategory(Intent.CATEGORY_OPENABLE);
+                          i.setType("*/*");
+                          i.putExtra(Intent.EXTRA_MIME_TYPES, new String[] { "application/zip", "application/x-zip-compressed", "application/octet-stream" });
+                          startActivityForResult(i, REQ_DRIVER);
+                      }
+                  }));
+                  driverOut = text("Nenhum driver conferido ainda.", 14, false, 0xFFCFD8DC);
+                  content.addView(driverOut);
+                  content.addView(text("Como usar depois", 18, true, 0xFF80CBC4));
+                  content.addView(text("1. Se o resultado for OK, abra o Banana Native.\n2. Na página do Ocarina, em Game settings, escolha GPU driver e importe o mesmo .zip.\n"
+                          + "3. Se o jogo não abrir ou travar, volte para o driver do sistema.\nO driver roda dentro do processo do jogo, então só use pacotes de fonte confiável.", 13, false, 0xFFCFD8DC));
+              }
+
+              @Override
+              protected void onActivityResult(int req, int res, Intent data) {
+                  super.onActivityResult(req, res, data);
+                  if (req != REQ_DRIVER || res != RESULT_OK || data == null || data.getData() == null) return;
+                  final Uri uri = data.getData();
+                  if (driverOut == null) showDrivers();
+                  driverOut.setText("Conferindo...");
+                  final int sdk = Build.VERSION.SDK_INT;
+                  new Thread(new Runnable() {
+                      public void run() {
+                          String out;
+                          try (InputStream in = getContentResolver().openInputStream(uri)) {
+                              if (in == null) throw new java.io.IOException("não foi possível abrir o arquivo");
+                              DriverCheck.Result r = DriverCheck.inspect(in, sdk, new DriverCheck.Limits());
+                              out = describe(r);
+                          } catch (Exception e) {
+                              out = "Falha ao ler o arquivo: " + e.getMessage();
+                          }
+                          final String shown = out;
+                          runOnUiThread(new Runnable() { public void run() { if (driverOut != null) driverOut.setText(shown); } });
+                      }
+                  }).start();
+              }
+
+              private String describe(DriverCheck.Result r) {
+                  StringBuilder sb = new StringBuilder();
+                  sb.append(r.ok ? "[OK] Pacote aceito\n" : "[X] Pacote recusado\n");
+                  if (!r.name.isEmpty()) sb.append("Nome: ").append(r.name).append('\n');
+                  if (!r.author.isEmpty()) sb.append("Autor: ").append(r.author).append('\n');
+                  if (!r.driverVersion.isEmpty()) sb.append("Driver: ").append(r.driverVersion).append('\n');
+                  if (!r.libraryName.isEmpty()) sb.append("Biblioteca: ").append(r.libraryName).append('\n');
+                  sb.append("Exige Android API ").append(r.minApi).append(" | arquivos: ").append(r.files)
+                    .append(" | zip ").append(r.zipBytes >> 20).append(" MB, descompactado ").append(r.unpackedBytes >> 20).append(" MB\n");
+                  if (r.sha256 != null) sb.append("SHA-256: ").append(r.sha256).append('\n');
+                  for (String e : r.errors) sb.append("ERRO: ").append(e).append('\n');
+                  for (String w : r.warnings) sb.append("Aviso: ").append(w).append('\n');
+                  return sb.toString();
+              }
+
+              // ------------------------------------------------------------------ Banana Native
+              private void showBanana() {
+                  page("Banana Native", "O jogo roda dentro do Banana Native; este app só prepara as opções e confere o aparelho e os drivers.");
+                  String info;
+                  try {
+                      android.content.pm.PackageInfo pi = getPackageManager().getPackageInfo(BANANA, 0);
+                      info = "[OK] Banana Native instalado (versão " + pi.versionName + ")";
+                      content.addView(text(info, 16, true, GREEN));
+                      content.addView(action("Abrir o Banana Native", new View.OnClickListener() {
+                          public void onClick(View v) {
+                              Intent li = getPackageManager().getLaunchIntentForPackage(BANANA);
+                              if (li != null) startActivity(li);
+                          }
+                      }));
+                  } catch (PackageManager.NameNotFoundException e) {
+                      content.addView(text("[!] Banana Native não está instalado.", 16, true, AMBER));
+                      content.addView(text("Baixe só da página oficial (" + OFFICIAL + "). O app pede acesso a todos os arquivos e à instalação de outros apps, "
+                              + "e o mantenedor mudou em novembro de 2026: confira a origem antes de instalar.", 13, false, 0xFFCFD8DC));
+                  }
+                  content.addView(text("Como aplicar o perfil", 18, true, 0xFF80CBC4));
+                  content.addView(text("1. Em Perfis e opções, escolha o perfil (no S24 FE, comece pelo Performance).\n"
+                          + "2. No Banana Native, abra a página do Ocarina e use Game settings para as opções comuns (resolução, limite de quadros, RAM saver, GPU driver).\n"
+                          + "3. As demais chaves (DM_...) ficam em Settings > Advanced; ative Show developer options para vê-las e digite o valor da lista abaixo.\n"
+                          + "4. Se o Android fechar o jogo, troque para o perfil Economia extrema de RAM.", 13, false, 0xFFCFD8DC));
+                  content.addView(text("Valores do perfil atual", 18, true, 0xFF80CBC4));
+                  StringBuilder sb = new StringBuilder();
+                  for (Catalog.Option o : Catalog.options()) {
+                      String v = values.get(o.key);
+                      if (v != null && !v.isEmpty()) sb.append(o.label).append("\n    ").append(o.key).append(" = ").append(v).append("  (").append(o.labels[o.indexOf(v)]).append(")\n");
+                  }
+                  content.addView(text(sb.length() == 0 ? "Nenhuma chave: vale o padrão do host." : sb.toString(), 12, false, 0xFFE0E0E0));
+              }
+          }
+          '@ | Set-Content -Path 'project/app/src/main/java/app/ootcompanion/MainActivity.java' -Encoding utf8NoBOM
+
+          New-Item -ItemType Directory -Force (Split-Path -Parent 'project/tests/CoreTests.java') | Out-Null
+          @'
+          import app.ootcompanion.core.*;
+
+          import java.io.ByteArrayInputStream;
+          import java.io.ByteArrayOutputStream;
+          import java.io.File;
+          import java.io.FileInputStream;
+          import java.security.MessageDigest;
+          import java.util.*;
+          import java.util.zip.ZipEntry;
+          import java.util.zip.ZipOutputStream;
+
+          /** Testes do nucleo (sem Android). Uso: java -cp out CoreTests [iteracoes_de_fuzz] */
+          public class CoreTests {
+              static int checks = 0;
+
+              static void check(boolean c, String what) {
+                  checks++;
+                  if (!c) { System.err.println("FALHOU: " + what); System.exit(1); }
+              }
+
+              // ------------------------------------------------------------- MiniJson
+              static void testJson(int iters) {
+                  Map<String, Object> m = MiniJson.parseObject("{\"a\": 1, \"b\": \"x\\ny\\u00e9\\\"\", \"c\": [1, 2, {\"d\": null}], \"e\": true, \"f\": -2.5e1 }");
+                  check(((Number) m.get("a")).longValue() == 1, "json inteiro");
+                  check("x\nyé\"".equals(m.get("b")), "json escapes");
+                  check(m.get("e") == Boolean.TRUE && ((Number) m.get("f")).doubleValue() == -25.0, "json bool e decimal");
+                  check(MiniJson.parseObject("{}").isEmpty(), "json vazio");
+                  String[] bad = { "", "{", "{\"a\":}", "{\"a\":1,}", "{\"a\" 1}", "[1]", "{\"a\":1} x", "{\"a\":\"\\q\"}", "{\"a\":\"\\u12\"}", "{\"a\":\"abc", "{\"a\":\"\u0001\"}", "{a:1}" };
+                  for (String b : bad) {
+                      try { MiniJson.parseObject(b); check(false, "json invalido aceito: " + b); } catch (IllegalArgumentException ok) { checks++; }
+                  }
+                  StringBuilder deep = new StringBuilder();
+                  for (int i = 0; i < 100; i++) deep.append("{\"a\":");
+                  deep.append("1");
+                  for (int i = 0; i < 100; i++) deep.append("}");
+                  try { MiniJson.parseObject(deep.toString()); check(false, "json fundo demais aceito"); } catch (IllegalArgumentException ok) { checks++; }
+
+                  // fuzz: so IllegalArgumentException e permitido
+                  Random rnd = new Random(1);
+                  String seed = "{\"schemaVersion\":1,\"name\":\"RADV\",\"minApi\":34,\"libraryName\":\"vulkan.radeon.so\",\"x\":[1,2,{\"y\":\"z\"}]}";
+                  for (int i = 0; i < iters; i++) {
+                      char[] c = seed.toCharArray();
+                      int muts = 1 + rnd.nextInt(4);
+                      String pool = "{}[],:\"\\ 0aeE.-+";
+                      for (int k = 0; k < muts; k++) c[rnd.nextInt(c.length)] = (char) (rnd.nextInt(3) == 0 ? rnd.nextInt(128) : pool.charAt(rnd.nextInt(pool.length())));
+                      String s = new String(c);
+                      if (rnd.nextBoolean() && s.length() > 3) s = s.substring(0, rnd.nextInt(s.length()));
+                      try { MiniJson.parseObject(s); } catch (IllegalArgumentException ok) { /* esperado */ }
+                  }
+              }
+
+              // ------------------------------------------------------------- Catalogo e arquivo env
+              static void testCatalog() {
+                  Set<String> keys = new HashSet<>();
+                  for (Catalog.Option o : Catalog.options()) {
+                      check(keys.add(o.key), "chave repetida " + o.key);
+                      check(o.key.startsWith("DM_"), "chave fora do padrao " + o.key);
+                      check(o.values.length == o.labels.length && o.values[0].isEmpty(), "valores/rotulos " + o.key);
+                      check(!o.label.isEmpty() && !o.help.isEmpty(), "texto vazio " + o.key);
+                      check(o.accepts("") && !o.accepts("valor-que-nao-existe") && !o.accepts(null), "accepts " + o.key);
+                      Set<String> vs = new HashSet<>(Arrays.asList(o.values));
+                      check(vs.size() == o.values.length, "valor repetido em " + o.key);
+                  }
+                  check(Catalog.profiles().size() == 5, "5 perfis");
+                  for (Catalog.Profile p : Catalog.profiles()) {
+                      for (Map.Entry<String, String> e : p.values.entrySet()) {
+                          Catalog.Option o = Catalog.find(e.getKey());
+                          check(o != null, "perfil " + p.id + " usa chave fora do catalogo " + e.getKey());
+                          check(o.accepts(e.getValue()), "perfil " + p.id + " valor invalido em " + e.getKey() + "=" + e.getValue());
+                      }
+                  }
+                  check(Catalog.profile("default").values.isEmpty(), "perfil padrao nao grava nada");
+                  Catalog.Profile perf = Catalog.profile("performance");
+                  check("1280x720".equals(perf.values.get("DM_WINDOW_SIZE")) && "30".equals(perf.values.get("DM_FPS_TARGET")), "performance: resolucao e fps");
+                  check("0".equals(perf.values.get("DM_VK_VEGETATION")) && "2".equals(perf.values.get("DM_VK_RAM_SAVER")), "performance: vegetacao e RAM saver");
+                  check(!perf.values.containsKey("DM_OOT_TEXTURE_POOL_X2") && !perf.values.containsKey("DM_OOT_MAX_RESOLUTION"), "performance nao liga o que gasta memoria");
+                  check(Catalog.find("DM_NAO_EXISTE") == null && Catalog.profile("xx") == null, "busca inexistente");
+                  // cada perfil de 8 GB nao pode gerar aviso
+                  for (String id : new String[] { "performance", "economy", "balanced", "default" })
+                      check(EnvFile.validate(Catalog.profile(id).values, 7600).isEmpty(), "perfil " + id + " gera aviso em 8 GB: " + EnvFile.validate(Catalog.profile(id).values, 7600));
+                  // o perfil Performance e mais leve que o Equilibrado em tudo que importa
+                  Catalog.Profile bal = Catalog.profile("balanced"), eco = Catalog.profile("economy");
+                  check(Integer.parseInt(perf.values.get("DM_OOT_DRAW_DISTANCE")) < Integer.parseInt(bal.values.get("DM_OOT_DRAW_DISTANCE")), "performance: distancia menor");
+                  check(Integer.parseInt(eco.values.get("DM_OOT_DRAW_DISTANCE")) < Integer.parseInt(perf.values.get("DM_OOT_DRAW_DISTANCE")), "economia: distancia ainda menor");
+                  check(Double.parseDouble(eco.values.get("DM_RENDER_SCALE")) < Double.parseDouble(perf.values.get("DM_RENDER_SCALE")), "economia: escala menor");
+                  check(Integer.parseInt(eco.values.get("DM_VK_IMG_LIMIT_MB")) < Integer.parseInt(perf.values.get("DM_VK_IMG_LIMIT_MB")), "economia: cache menor");
+              }
+
+              static void testEnvFile(int iters) {
+                  for (Catalog.Profile p : Catalog.profiles()) {
+                      String text = EnvFile.toText(p.values, p.name);
+                      EnvFile.Parsed back = EnvFile.parse(text);
+                      check(back.values.equals(p.values) && back.unknownKeys.isEmpty() && back.badLines.isEmpty(), "ida e volta do perfil " + p.id);
+                      check(p.id.equals(EnvFile.matchProfile(back.values)), "matchProfile " + p.id);
+                  }
+                  EnvFile.Parsed x = EnvFile.parse("# c\n\nDM_VK_NDSR=4\nDM_NOVA=1\nDM_FPS_TARGET=45\nsem igual\nDM_VK_VEGETATION=0  \r\n");
+                  check(x.values.size() == 2 && "4".equals(x.values.get("DM_VK_NDSR")) && "0".equals(x.values.get("DM_VK_VEGETATION")), "parse valores");
+                  check(x.unknownKeys.equals(Collections.singletonList("DM_NOVA")), "chave desconhecida");
+                  check(x.badLines.size() == 2, "linhas ruins (valor fora da lista e sem igual)");
+                  check(EnvFile.parse(null).values.isEmpty() && EnvFile.parse("").values.isEmpty(), "parse nulo e vazio");
+                  check(EnvFile.matchProfile(new HashMap<>()) != null && "default".equals(EnvFile.matchProfile(new HashMap<>())), "vazio = padrao");
+                  Map<String, String> custom = new LinkedHashMap<>(Catalog.profile("performance").values);
+                  custom.put("DM_VK_NDSR", "4");
+                  check(EnvFile.matchProfile(custom) == null, "personalizado nao casa com perfil");
+
+                  // regras cruzadas
+                  Map<String, String> v = new LinkedHashMap<>();
+                  v.put("DM_OOT_FOG_AT_CUT", "2");
+                  check(EnvFile.validate(v, 0).size() == 1, "neblina sem distancia");
+                  v.put("DM_OOT_DRAW_DISTANCE", "80");
+                  check(EnvFile.validate(v, 0).isEmpty(), "neblina com distancia");
+                  v.clear(); v.put("DM_VK_RAM_SAVER", "2"); v.put("DM_MEM_FILEBACK", "0");
+                  check(EnvFile.validate(v, 0).size() == 1, "RAM saver sem file-back");
+                  v.clear(); v.put("DM_VK_TEX_SOFT_LEVELS", "2"); v.put("DM_VK_TEX_SOFT", "0");
+                  check(EnvFile.validate(v, 0).size() == 1, "niveis com texturas suaves desligadas");
+                  v.clear(); v.put("DM_OOT_TEXTURE_POOL_X2", "1"); v.put("DM_OOT_MAX_RESOLUTION", "1"); v.put("DM_WINDOW_SIZE", "2560x1440"); v.put("DM_VK_IMG_LIMIT_MB", "4096");
+                  check(EnvFile.validate(v, 7600).size() == 4, "4 avisos em 8 GB");
+                  check(EnvFile.validate(v, 12000).isEmpty(), "sem avisos em 12 GB");
+                  check(EnvFile.validate(v, 0).isEmpty(), "RAM desconhecida: sem avisos de RAM");
+                  v.clear(); v.put("DM_LIXO", "1"); v.put("DM_VK_NDSR", "9");
+                  check(EnvFile.validate(v, 0).size() == 2, "chave desconhecida e valor invalido");
+
+                  // fuzz do parse: nunca lanca excecao
+                  Random rnd = new Random(7);
+                  String base = EnvFile.toText(Catalog.profile("performance").values, "x");
+                  for (int i = 0; i < iters; i++) {
+                      char[] c = base.toCharArray();
+                      for (int k = 0; k < 1 + rnd.nextInt(5); k++) c[rnd.nextInt(c.length)] = (char) rnd.nextInt(256);
+                      EnvFile.Parsed p = EnvFile.parse(new String(c));
+                      EnvFile.validate(p.values, 7600);
+                  }
+              }
+
+              // ------------------------------------------------------------- Prontidao
+              static Readiness.Input phone(String model, long total, long avail, int sdk, long vk, long free) {
+                  Readiness.Input i = new Readiness.Input();
+                  i.model = model; i.hardware = "s5e9945"; i.totalRamMb = total; i.availRamMb = avail; i.sdk = sdk; i.vulkanVersion = vk; i.freeStorageMb = free;
+                  return i;
+              }
+
+              static void testReadiness() {
+                  long vk13 = (1L << 22) | (3L << 12), vk11 = (1L << 22) | (1L << 12);
+                  Readiness.Report s24 = Readiness.evaluate(phone("SM-S721B", 7600, 3000, 34, vk13, 100 * 1024));
+                  check(s24.isS24Fe && s24.verdict == Readiness.Verdict.MAYBE && "performance".equals(s24.recommendedProfile), "S24 FE: possivel, perfil Performance");
+                  check(Readiness.evaluate(phone("SM-S721U", 7600, 5000, 34, vk13, 100 * 1024)).isS24Fe, "S24 FE (variante)");
+                  check(!Readiness.evaluate(phone("SM-S931B", 12000, 6000, 35, vk13, 200 * 1024)).isS24Fe, "outro modelo");
+
+                  Readiness.Report big = Readiness.evaluate(phone("XX", 15500, 8000, 35, vk13, 200 * 1024));
+                  big.rows.removeIf(r -> r.name.equals("GPU"));
+                  check("balanced".equals(big.recommendedProfile), "12+ GB: Equilibrado");
+
+                  Readiness.Input clean = phone("XX", 15500, 8000, 35, vk13, 200 * 1024);
+                  clean.hardware = "qcom";
+                  check(Readiness.evaluate(clean).verdict == Readiness.Verdict.READY, "aparelho forte e sem avisos = pronto");
+
+                  check(Readiness.evaluate(phone("XX", 3800, 1000, 34, vk13, 100 * 1024)).verdict == Readiness.Verdict.BLOCKED, "4 GB bloqueia");
+                  check(Readiness.evaluate(phone("XX", 7600, 3000, 31, vk13, 100 * 1024)).verdict == Readiness.Verdict.BLOCKED, "Android 12 bloqueia");
+                  check(Readiness.evaluate(phone("XX", 0, 0, 34, vk13, 100 * 1024)).verdict == Readiness.Verdict.NEED_DATA, "RAM ilegivel = faltam medidas");
+                  check(Readiness.evaluate(phone("XX", Readiness.RAM_MIN_MB, 3000, 34, vk13, 1)).verdict == Readiness.Verdict.MAYBE, "no minimo ainda e ressalva");
+                  check(Readiness.evaluate(phone("XX", Readiness.RAM_MIN_MB - 1, 3000, 34, vk13, 1)).verdict == Readiness.Verdict.BLOCKED, "1 MB abaixo do minimo bloqueia");
+                  check("economy".equals(Readiness.evaluate(phone("XX", 7000, 3000, 34, vk13, 1)).recommendedProfile), "RAM minima recomenda economia");
+                  Readiness.Report old = Readiness.evaluate(phone("SM-S721B", 7600, 3000, 34, vk11, 100 * 1024));
+                  boolean warnVk = false;
+                  for (Readiness.Row r : old.rows) if (r.name.equals("Vulkan do sistema") && r.status == Readiness.Status.WARN) warnVk = true;
+                  check(warnVk, "Vulkan 1.1 do sistema gera ressalva");
+                  Random rnd = new Random(3);
+                  for (int i = 0; i < 20000; i++) {
+                      Readiness.Input in = phone(rnd.nextBoolean() ? "SM-S721B" : "ZZ", rnd.nextInt(20000) - 100, rnd.nextInt(10000) - 100, rnd.nextInt(40), rnd.nextInt(3) == 0 ? -1 : (1L << 22) | ((long) rnd.nextInt(5) << 12), rnd.nextInt(300000) - 10);
+                      Readiness.Report r = Readiness.evaluate(in);
+                      boolean reqFail = false;
+                      for (Readiness.Row row : r.rows) if (row.required && row.status == Readiness.Status.FAIL) reqFail = true;
+                      check((r.verdict == Readiness.Verdict.BLOCKED) == reqFail && !r.summary.isEmpty() && Catalog.profile(r.recommendedProfile) != null, "invariantes da prontidao");
+                  }
+              }
+
+              // ------------------------------------------------------------- Pacote de driver
+              static byte[] elf(int machine, int cls) {
+                  byte[] b = new byte[64];
+                  b[0] = 0x7F; b[1] = 'E'; b[2] = 'L'; b[3] = 'F'; b[4] = (byte) cls; b[5] = 1; b[6] = 1;
+                  b[18] = (byte) (machine & 255); b[19] = (byte) (machine >> 8);
+                  return b;
+              }
+
+              static byte[] zip(Object... kv) throws Exception {
+                  ByteArrayOutputStream bo = new ByteArrayOutputStream();
+                  try (ZipOutputStream z = new ZipOutputStream(bo)) {
+                      for (int i = 0; i < kv.length; i += 2) {
+                          z.putNextEntry(new ZipEntry((String) kv[i]));
+                          Object d = kv[i + 1];
+                          z.write(d instanceof String ? ((String) d).getBytes("UTF-8") : (byte[]) d);
+                          z.closeEntry();
+                      }
+                  }
+                  return bo.toByteArray();
+              }
+
+              static String meta(String lib, int minApi, String drv) {
+                  return "{\"schemaVersion\":1,\"name\":\"RADV Xclipse\",\"author\":\"alguem\",\"packageVersion\":\"1\",\"driverVersion\":\"" + drv
+                          + "\",\"minApi\":" + minApi + ",\"libraryName\":\"" + lib + "\"}";
+              }
+
+              static DriverCheck.Result run(byte[] z, int sdk, DriverCheck.Limits lim) throws Exception {
+                  return DriverCheck.inspect(new ByteArrayInputStream(z), sdk, lim);
+              }
+
+              static boolean hasError(DriverCheck.Result r, String part) {
+                  for (String e : r.errors) if (e.contains(part)) return true;
+                  return false;
+              }
+
+              static void testDriver() throws Exception {
+                  DriverCheck.Limits lim = new DriverCheck.Limits();
+                  byte[] good = zip("meta.json", meta("vulkan.radeon.so", 34, "Vulkan 1.4.368"), "vulkan.radeon.so", elf(0xB7, 2), "NOTICE.txt", "licencas");
+                  DriverCheck.Result r = run(good, 34, lim);
+                  check(r.ok && r.errors.isEmpty() && r.warnings.isEmpty(), "driver bom: " + r.errors + r.warnings);
+                  check("RADV Xclipse".equals(r.name) && "vulkan.radeon.so".equals(r.libraryName) && r.minApi == 34 && r.files == 3, "campos do meta");
+                  MessageDigest md = MessageDigest.getInstance("SHA-256");
+                  StringBuilder sb = new StringBuilder();
+                  for (byte b : md.digest(good)) sb.append(String.format("%02x", b & 255));
+                  check(sb.toString().equals(r.sha256) && r.zipBytes == good.length, "hash e tamanho do zip");
+
+                  check(hasError(run(zip("a.so", elf(0xB7, 2)), 34, lim), "meta.json"), "sem meta.json");
+                  check(hasError(run(zip("meta.json", meta("x.so", 34, "Vulkan 1.3"), "y.so", elf(0xB7, 2)), 34, lim), "não está dentro"), "biblioteca ausente");
+                  check(hasError(run(zip("meta.json", meta("x.so", 34, "Vulkan 1.3"), "x.so", elf(0x3E, 2)), 34, lim), "ARM64"), "x86-64 recusado");
+                  check(hasError(run(zip("meta.json", meta("x.so", 34, "Vulkan 1.3"), "x.so", elf(0xB7, 1)), 34, lim), "ARM64"), "32 bits recusado");
+                  check(hasError(run(zip("meta.json", meta("x.so", 34, "Vulkan 1.3"), "x.so", "texto"), 34, lim), "ELF"), "nao ELF");
+                  check(hasError(run(zip("meta.json", meta("x.so", 35, "Vulkan 1.3"), "x.so", elf(0xB7, 2)), 34, lim), "API 35"), "minApi acima do aparelho");
+                  check(hasError(run(zip("meta.json", "{ruim", "x.so", elf(0xB7, 2)), 34, lim), "meta.json inválido"), "json ruim");
+                  check(hasError(run(zip("meta.json", "{\"name\":\"x\"}", "x.so", elf(0xB7, 2)), 34, lim), "libraryName"), "sem libraryName");
+                  check(hasError(run(zip("meta.json", meta("../x.so", 34, "Vulkan 1.3"), "x.so", elf(0xB7, 2)), 34, lim), "libraryName inválido"), "libraryName com ..");
+                  check(hasError(run(zip("../fora.so", elf(0xB7, 2), "meta.json", meta("x.so", 34, "Vulkan 1.3")), 34, lim), "suspeito"), "zip-slip");
+                  check(hasError(run(zip("/abs/x.so", elf(0xB7, 2)), 34, lim), "suspeito"), "caminho absoluto");
+                  check(hasError(run("isto nao e um zip".getBytes(), 34, lim), "zip"), "nao e zip");
+                  check(!run(new byte[0], 34, lim).ok, "vazio");
+                  check(!run(zip(), 34, lim).ok, "zip sem arquivos");
+
+                  DriverCheck.Result w = run(zip("meta.json", meta("x.so", 34, "Vulkan 1.2.5"), "x.so", elf(0xB7, 2)), 34, lim);
+                  check(w.ok && w.warnings.size() == 1 && w.warnings.get(0).contains("1.3"), "Vulkan 1.2: so aviso");
+                  DriverCheck.Result nov = run(zip("meta.json", meta("x.so", 34, "sem versao"), "x.so", elf(0xB7, 2)), 34, lim);
+                  check(nov.ok && nov.warnings.size() == 1, "sem versao do Vulkan: aviso");
+                  DriverCheck.Result sub = run(zip("pasta/meta.json", meta("x.so", 34, "Vulkan 1.3"), "pasta/x.so", elf(0xB7, 2)), 34, lim);
+                  check(sub.ok, "tudo dentro de uma pasta");
+
+                  DriverCheck.Limits small = new DriverCheck.Limits();
+                  small.maxFiles = 3;
+                  check(hasError(run(zip("meta.json", meta("x.so", 34, "Vulkan 1.3"), "x.so", elf(0xB7, 2), "a", "1", "b", "2"), 34, small), "arquivos"), "arquivos demais");
+                  DriverCheck.Limits tiny = new DriverCheck.Limits();
+                  tiny.maxUnpackedBytes = 1000;
+                  check(hasError(run(zip("meta.json", meta("x.so", 34, "Vulkan 1.3"), "x.so", new byte[5000]), 34, tiny), "descompactado"), "descompactado demais");
+                  tiny = new DriverCheck.Limits();
+                  tiny.maxZipBytes = 100;
+                  check(hasError(run(good, 34, tiny), "zip maior"), "zip grande demais");
+                  // bomba de compressao: 20 MB de zeros ocupam poucos KB
+                  DriverCheck.Result bomb = run(zip("meta.json", meta("x.so", 34, "Vulkan 1.3"), "x.so", new byte[20 << 20]), 34, lim);
+                  boolean ratio = false;
+                  for (String s : bomb.warnings) if (s.contains("compressão")) ratio = true;
+                  check(ratio, "aviso de taxa de compressao");
+
+                  // fuzz do zip: nunca lanca excecao diferente de IOException
+                  Random rnd = new Random(11);
+                  for (int i = 0; i < 3000; i++) {
+                      byte[] z = good.clone();
+                      for (int k = 0; k < 1 + rnd.nextInt(6); k++) z[rnd.nextInt(z.length)] = (byte) rnd.nextInt(256);
+                      if (rnd.nextBoolean()) z = Arrays.copyOf(z, rnd.nextInt(z.length));
+                      try { run(z, 34, lim); } catch (java.io.IOException ok) { /* aceitavel */ }
+                  }
+
+                  // pacote real, se informado
+                  String real = System.getenv("DRIVER_ZIP");
+                  if (real != null && new File(real).exists()) {
+                      try (FileInputStream f = new FileInputStream(real)) {
+                          DriverCheck.Result rr = DriverCheck.inspect(f, 34, lim);
+                          System.out.println("  pacote real: ok=" + rr.ok + " nome=" + rr.name + " lib=" + rr.libraryName + " minApi=" + rr.minApi
+                                  + " arquivos=" + rr.files + " descompactado=" + (rr.unpackedBytes >> 20) + " MB hash=" + rr.sha256.substring(0, 16) + " avisos=" + rr.warnings + " erros=" + rr.errors);
+                          check(rr.ok && "vulkan.radeon.so".equals(rr.libraryName), "pacote real aceito");
+                      }
+                  }
+              }
+
+              public static void main(String[] args) throws Exception {
+                  int iters = args.length > 0 ? Integer.parseInt(args[0]) : 50000;
+                  System.out.println("json");          testJson(iters);
+                  System.out.println("catalogo");      testCatalog();
+                  System.out.println("env.txt");       testEnvFile(iters);
+                  System.out.println("prontidao");     testReadiness();
+                  System.out.println("driver");        testDriver();
+                  System.out.println("OK: " + checks + " verificacoes passaram");
+              }
+          }
+          '@ | Set-Content -Path 'project/tests/CoreTests.java' -Encoding utf8NoBOM
+
+          New-Item -ItemType Directory -Force (Split-Path -Parent 'project/tests/run.sh') | Out-Null
+          @'
+          #!/usr/bin/env bash
+          # Compila o nucleo (sem Android) e roda os testes. Uso: tests/run.sh [iteracoes_de_fuzz]
+          set -euo pipefail
+          cd "$(dirname "$0")/.."
+          OUT="${TMPDIR:-/tmp}/oot_companion_test"
+          rm -rf "$OUT" && mkdir -p "$OUT"
+          javac -encoding UTF-8 --release 17 -Xlint:all -d "$OUT" app/src/main/java/app/ootcompanion/core/*.java tests/CoreTests.java
+          java -ea -cp "$OUT" CoreTests "${1:-50000}"
+          '@ | Set-Content -Path 'project/tests/run.sh' -Encoding utf8NoBOM
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: project
+          path: project
+          if-no-files-found: error
+
+  tests:
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: project
+          path: .
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Testes do nucleo
+        run: bash tests/run.sh 100000
+
+  build:
+    needs: tests
+    runs-on: ubuntu-latest
+    env:
+      ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+      ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: project
+          path: .
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+      - name: Assinatura
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            echo "KEYSTORE_FILE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+            echo "KEYSTORE_PASSWORD=$ANDROID_KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "SIGNING=estavel" >> "$GITHUB_ENV"
+          else
+            echo "::warning::Sem segredos de keystore: o APK sera assinado com a chave de depuracao."
+            echo "SIGNING=depuracao" >> "$GITHUB_ENV"
+          fi
+      - name: Compilar o APK
+        run: |
+          echo "VERSION_CODE=$GITHUB_RUN_NUMBER" >> "$GITHUB_ENV"
+          echo "VERSION_NAME=1.0.$GITHUB_RUN_NUMBER" >> "$GITHUB_ENV"
+          VERSION_CODE=$GITHUB_RUN_NUMBER VERSION_NAME=1.0.$GITHUB_RUN_NUMBER gradle --no-daemon assembleRelease
+      - name: Resumo e arquivo final
+        run: |
+          mkdir -p out
+          cp app/build/outputs/apk/release/*.apk "out/OoTCompanion-1.0.$GITHUB_RUN_NUMBER.apk"
+          SIZE=$(du -h out/*.apk | cut -f1)
+          printf '## Android build 1.0.%s\nAssinatura: %s\nTamanho do APK: %s\n' "$GITHUB_RUN_NUMBER" "$SIGNING" "$SIZE" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OoTCompanion-apk
+          path: out
