@@ -1,0 +1,47 @@
+plugins {
+    id 'com.android.application'
+}
+
+def keystoreFile = System.getenv('KEYSTORE_FILE')
+
+android {
+    namespace 'app.ootcompanion'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId 'app.ootcompanion'
+        minSdk 29
+        targetSdk 34
+        versionCode((System.getenv('VERSION_CODE') ?: '1').toInteger())
+        versionName(System.getenv('VERSION_NAME') ?: '1.0')
+    }
+
+    signingConfigs {
+        release {
+            if (keystoreFile) {
+                storeFile file(keystoreFile)
+                storePassword System.getenv('KEYSTORE_PASSWORD')
+                keyAlias System.getenv('KEY_ALIAS') ?: 'oot'
+                keyPassword System.getenv('KEYSTORE_PASSWORD')
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            // Sem keystore estavel o APK sai assinado com a chave de depuracao (atualizar por cima pode exigir desinstalar).
+            signingConfig keystoreFile ? signingConfigs.release : signingConfigs.debug
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    lint {
+        abortOnError false
+        checkReleaseBuilds false
+    }
+}
